@@ -37,8 +37,10 @@ It has no I/O, so it is unit-testable and the experiment engine can run the very
 3. `REMEDIATING`: when the action is due, mark `RUNNING`, execute through the idempotency module, then verify with
    3 consecutive healthy probes. Healthy -> `RECOVERED`; otherwise back to `ANALYZING` for another decision.
 
-State lives in PostgreSQL, so after an application restart the next tick resumes. A `RUNNING` action is simply re-executed
-under the same idempotency key, which reconciles instead of repeating the effect.
+State lives in PostgreSQL, so after an application restart the next tick resumes. A persisted `RUNNING` action is
+recovered by issuing a fresh fencing token before execution. The action retains its original idempotency key, allowing
+the idempotency module to reconcile an already-applied effect instead of repeating it. This prevents an action holding
+an outdated fencing token from remaining permanently blocked after a worker restart.
 
 ## Recovery safeguards
 
@@ -46,6 +48,48 @@ under the same idempotency key, which reconciles instead of repeating the effect
 * Failover is rejected when no healthy backup exists.
 * Policies never loop: each has bounded retries and restarts.
 * Operator re-open starts a new epoch, so counters reset deliberately and visibly.
+
+
+## Fencing tokens and stale-worker protection
+
+CloudRescue uses monotonically increasing fencing tokens to prevent outdated recovery executions from performing
+database-coordinated remediation operations.
+
+### Token allocation
+
+* `service_fencing_tokens` stores the latest token for each service.
+* Every new token allocation locks the service's token row using `PESSIMISTIC_WRITE`.
+* The token is incremented and persisted before it is returned.
+* Token allocation uses a `REQUIRES_NEW` transaction, so the new generation survives rollback of the recovery worker's transaction.
+* Each `remediation_actions` row stores the token authorizing its execution.
+
+### Execution validation
+
+Before executing a remediation operation, `FencingService.executeWithToken()`:
+
+1. Starts or joins the worker's database transaction.
+2. Locks the corresponding service fencing-token row.
+3. Compares the action's token with the service's current token.
+4. Rejects execution with `StaleFencingTokenException` if the tokens differ.
+5. Holds the database lock while the coordinated operation runs.
+
+This serializes token allocation against an operation already holding the service's fencing lock.
+
+### Worker restart and recovery
+
+A newly created action receives a token before execution. A persisted action whose status is `RUNNING` receives a fresh token when resumed by the worker. This allows recovery to continue after a process interruption even if a newer token has already been allocated.
+
+The logical action's idempotency key remains unchanged when its fencing token is renewed.
+
+### Lost acknowledgements
+
+If a simulated remediation effect succeeds but its acknowledgement is lost, the idempotency module reconciles the result on retry. Fencing authorization and idempotency serve different purposes: fencing rejects stale execution, while idempotency prevents duplicate logical effects.
+
+### Scope and limitations
+
+The current implementation provides database-coordinated fencing inside CloudRescue's simulated recovery environment. The database lock protects operations participating in the same transaction and database coordination model.
+
+An independent downstream system, such as a real cloud provider or external service, must also validate fencing tokens at its own side-effect boundary to provide end-to-end distributed fencing. CloudRescue's current simulation does not establish that external enforcement.
 
 ## Data model
 

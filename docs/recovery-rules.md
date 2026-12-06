@@ -41,7 +41,25 @@ can. Covered by `SimulatorServiceTest` and `RecoveryCorrectnessIT`.
    * A step's database writes commit or roll back together. The simulator's effect log and the idempotency records commit separately, so after a rollback a re-run reconciles through the idempotency key, and the post-condition check catches any mismatch.
    * Policy selection (`RecoveryPolicy`) is untouched and still separate from execution (`RemediationService`).
 
+
+## Fencing and recovery after worker interruption (Phase 4)
+
+* Every remediation action carries a service-specific fencing token.
+* Token allocation is serialized using a PostgreSQL pessimistic write lock and committed in a separate transaction.
+* Before a remediation operation executes, the worker validates its token against the current service token while holding the fencing-row lock.
+* A stale token is rejected with `StaleFencingTokenException` before the coordinated operation executes.
+* A persisted `RUNNING` action receives a fresh token when resumed after a worker interruption.
+* Token renewal does not change the action's idempotency key. This allows an already-applied effect to be reconciled without executing it twice.
+* Lost acknowledgements continue to use idempotency reconciliation.
+
+The fencing guarantee currently applies to operations coordinated through CloudRescue's database transaction. External downstream systems must independently enforce fencing tokens at their own side-effect boundaries for end-to-end distributed protection.
+
+### Phase 4 verification
+
+`RecoveryCorrectnessIT` covers stale-token rejection, prevention of stale remediation side effects, concurrent token allocation, serialization against an in-flight operation, and recovery of a persisted `RUNNING` action. The complete backend `mvn -B clean verify` completed successfully on 2026-11-18.
+
    ## Unresolved edge cases
+
    1. **Self-healed after a failed action.** If a fault expires between a failed action and verification, the failed action is not credited; the policy simply chooses the next action. This costs one extra action (for `COST_AWARE` on an `UNAVAILABLE` incident that can be a restart of an already-healthy node). Chosen deliberately: recovery is credited only to an action that worked.
    2. **Verification is 3 immediate probes, not a sustained window.** A flapping fault (high error rate) could pass by chance.
    3. **"Exactly one active node per service" is enforced by application logic and verification, not a database constraint.** A partial unique index would break bulk updates (non-deferrable); a trigger or exclusion approach is future work.
@@ -49,4 +67,4 @@ can. Covered by `SimulatorServiceTest` and `RecoveryCorrectnessIT`.
    5. **Probabilistic simulator with one shared RNG:** live runs are not bit-for-bit reproducible; the experiment engine is.
    6. **The incident row lock has no timeout**, so a step that hangs would hold the lock.
    7. **Connection use.** A step holds one database connection for its transaction while the idempotency module uses a second (`REQUIRES_NEW`). This is safe with the default single scheduler thread; with many worker threads the connection pool must be larger than twice the thread count.
-   8. **Test status.** `mvn -B clean verify` on 2026-10-26: 47 tests, 0 failures, 0 errors, against real PostgreSQL (Testcontainers). The GitHub Actions run has not been verified yet.
+   8. **Test status.** On 2026-12-06, the local backend Maven build passed all 110 tests with zero failures, errors, or skipped tests. GitHub Actions status is unverified.
