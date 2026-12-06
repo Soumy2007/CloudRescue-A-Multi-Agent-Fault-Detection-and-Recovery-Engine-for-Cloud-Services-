@@ -24,16 +24,68 @@ class RecoveryMetricsTest {
     private RecoveryMetrics metrics;
 
     @BeforeEach
-    void setUp() {
-        registry = new SimpleMeterRegistry();
-        metrics = new RecoveryMetrics(registry);
+void setUp() {
+    registry = new SimpleMeterRegistry();
+    metrics = new RecoveryMetrics(registry);
+}
+
+// ADD THE NEW TEST HERE
+@Test
+void allMetricsAreRegisteredWithZeroValuesAtStartup() {
+
+    // Check incident detection metrics
+    for (FailureType type : FailureType.values()) {
+        Counter counter = registry.find("cloudrescue.incidents.detected")
+                .tag("failure_type", type.name().toLowerCase())
+                .counter();
+
+        assertNotNull(counter, "Incident metric must exist: " + type);
+        assertEquals(0.0, counter.count());
     }
 
-    private double count(String name, String... tags) {
-        Counter c = registry.find(name).tags(tags).counter();
-        return c == null ? 0 : c.count();
+    // Check policy decision metrics
+    for (ActionType action : ActionType.values()) {
+        Counter counter = registry.find("cloudrescue.policy.decisions")
+                .tag("policy", "cost_aware")
+                .tag("decision", action.name().toLowerCase())
+                .counter();
+
+        assertNotNull(counter, "Policy metric must exist: " + action);
+        assertEquals(0.0, counter.count());
     }
 
+    // Check recovery attempt metrics
+    for (ActionType action : ActionType.values()) {
+        if (!action.isExecutable()) {
+            continue;
+        }
+
+        for (String result : new String[]{"success", "failure"}) {
+            Counter counter = registry.find("cloudrescue.recovery.attempts")
+                    .tag("action", action.name().toLowerCase())
+                    .tag("result", result)
+                    .counter();
+
+            assertNotNull(counter, "Recovery metric must exist");
+            assertEquals(0.0, counter.count());
+        }
+    }
+
+    // Check verification metrics
+    for (VerificationOutcome outcome : VerificationOutcome.values()) {
+        Counter counter = registry.find("cloudrescue.recovery.verification")
+                .tag("outcome", outcome.name().toLowerCase())
+                .counter();
+
+        assertNotNull(counter, "Verification metric must exist: " + outcome);
+        assertEquals(0.0, counter.count());
+    }
+}
+
+private double count(String name, String... tags) {
+    Counter c = registry.find(name).tags(tags).counter();
+    return c == null ? 0 : c.count();
+}
     @Test
     void detectionIsCountedPerFailureType() {
         metrics.incidentDetected(FailureType.UNAVAILABLE);

@@ -60,12 +60,14 @@ public class RecoveryWorker {
     private final TransactionTemplate tx;
     private final ServiceNodeRepository nodes;
     private final RecoveryMetrics metrics;
+    private final FencingService fencing;
 
     public RecoveryWorker(IncidentRepository incidentRepo, IncidentService incidents, RemediationActionRepository actions,
                           PolicyRunRepository policyRuns, PolicyRegistry policies, RemediationService remediation,
                           MonitorService monitor, Clock clock, PlatformTransactionManager txManager,
                           ServiceNodeRepository nodes, RecoveryMetrics metrics,
-                          @Value("${cloudrescue.workers.enabled:true}") boolean enabled) {
+                          FencingService fencing,
+                          @Value("${cloudrescue.workers.enabled:true}") boolean enabled ) {
         this.incidentRepo = incidentRepo;
         this.incidents = incidents;
         this.actions = actions;
@@ -78,6 +80,7 @@ public class RecoveryWorker {
         this.tx = new TransactionTemplate(txManager);
         this.nodes = nodes;
         this.metrics = metrics;
+        this.fencing = fencing;
     }
 
     @Scheduled(fixedDelayString = "${cloudrescue.recovery.tick-ms:1000}")
@@ -199,7 +202,10 @@ d = policies.get(inc.policyName).decide(new PolicyContext(
         Instant now = clock.instant();
         if (a.status == ActionStatus.PENDING && a.scheduledAt.isAfter(now)) return; // backoff delay not elapsed
 
-        remediation.prepare(inc, a);                 // fix target + expected post-state once, before executing
+        remediation.prepare(inc, a);  // fix target + expected post-state once, before executing
+        if (a.fencingToken == 0 || a.status == ActionStatus.RUNNING) {
+    a.fencingToken = fencing.issueToken(inc.serviceName);
+}
         a.status = ActionStatus.RUNNING;
         if (a.startedAt == null) a.startedAt = now;
         a = actions.saveAndFlush(a);                 // claim before side effects; optimistic lock rejects stale workers

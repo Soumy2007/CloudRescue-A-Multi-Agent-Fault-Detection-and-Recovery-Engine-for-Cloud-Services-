@@ -1,3 +1,4 @@
+import { call } from '../api'
 import { usePolling } from '../usePolling'
 import './observability.css'
 
@@ -22,9 +23,7 @@ interface Summary {
 }
 
 async function fetchSummary(): Promise<Summary> {
-  const res = await fetch('/api/observability/summary')
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json() as Promise<Summary>
+  return call<Summary>('/api/observability/summary')
 }
 
 const pct = (v: number | null) => (v === null ? 'n/a' : `${(v * 100).toFixed(1)}%`)

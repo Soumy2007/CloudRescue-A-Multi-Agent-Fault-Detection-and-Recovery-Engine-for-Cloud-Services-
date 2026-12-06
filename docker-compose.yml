@@ -1,7 +1,7 @@
 # Run everything:  docker compose up --build
-#   Dashboard  http://localhost:3000
-#   API        http://localhost:8080/api/services
-#   Swagger    http://localhost:8080/swagger-ui.html
+#   Dashboard  http://localhost:5173
+#   API        http://localhost:8081/api/services
+#   Swagger    http://localhost:8081/swagger-ui.html
 services:
   db:
     image: postgres:16-alpine
@@ -28,18 +28,20 @@ services:
       DB_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-cloudrescue}
       DB_USER: ${POSTGRES_USER:-cloudrescue}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-cloudrescue}
-      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-true}
+      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-false}
       DEFAULT_POLICY: ${DEFAULT_POLICY:-COST_AWARE}
       SIMULATION_SEED: ${SIMULATION_SEED:-42}
+      JWT_SECRET: ${JWT_SECRET}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD}
     ports:
       - "8081:8080"
-
   frontend:
     build: ./frontend
     depends_on:
       - backend
     ports:
-      - "3000:80"
+      - "5173:80"
 
 volumes:
   pgdata:

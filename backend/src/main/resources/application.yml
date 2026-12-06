@@ -42,8 +42,12 @@ springdoc:
     path: /swagger-ui.html
 
 cloudrescue:
+  security:
+    jwt:
+      secret: ${JWT_SECRET}
+      expiration-ms: ${JWT_EXPIRATION_MS:3600000}
   # Fault injection must stay disabled outside dev/test environments.
-  fault-injection-enabled: ${FAULT_INJECTION_ENABLED:true}
+  fault-injection-enabled: ${FAULT_INJECTION_ENABLED:false}
   workers:
     enabled: ${WORKERS_ENABLED:true}
   simulation:
@@ -52,10 +56,11 @@ cloudrescue:
     poll-interval-ms: ${MONITOR_POLL_MS:1000}
     probe-timeout-ms: 1000
   recovery:
-    # A FAILED/ESCALATED incident is re-opened when its service fails again, after min-age, while epoch < max-epoch.
+    # A FAILED/ESCALATED incident is re-opened while its service keeps failing: after min-age, and at most
+    # max-attempts times per failure (the budget renews once the service is healthy again).
     auto-reopen:
       min-age-ms: ${AUTO_REOPEN_MIN_AGE_MS:30000}
-      max-epoch: ${AUTO_REOPEN_MAX_EPOCH:3}
+      max-attempts: ${AUTO_REOPEN_MAX_ATTEMPTS:3}
     tick-ms: ${RECOVERY_TICK_MS:1000}
     default-policy: ${DEFAULT_POLICY:COST_AWARE}
   idempotency:

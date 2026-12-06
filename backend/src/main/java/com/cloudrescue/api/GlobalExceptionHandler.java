@@ -1,5 +1,6 @@
 package com.cloudrescue.api;
 
+import org.springframework.security.authentication.BadCredentialsException;
 import com.cloudrescue.common.Errors.*;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
@@ -46,7 +47,15 @@ public class GlobalExceptionHandler {
                 .map(f -> f.getField() + " " + f.getDefaultMessage()).collect(Collectors.joining("; "));
         return build(HttpStatus.BAD_REQUEST, msg, r);
     }
-
+    @ExceptionHandler(BadCredentialsException.class)
+    ResponseEntity<ApiError> badCredentials(
+        BadCredentialsException e, HttpServletRequest r) {
+    return build(
+            HttpStatus.UNAUTHORIZED,
+            "Invalid username or password",
+            r
+    );
+}
     @ExceptionHandler(Exception.class)
     ResponseEntity<ApiError> other(Exception e, HttpServletRequest r) {
         log.error("Unhandled error on {}", r.getRequestURI(), e);

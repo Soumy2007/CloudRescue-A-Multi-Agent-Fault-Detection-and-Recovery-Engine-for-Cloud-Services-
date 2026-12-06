@@ -20,6 +20,7 @@ public class Incident {
     public String policyName;
     public Long faultInjectionId;
     public Instant detectedAt;
+    public Instant reopenedAt;
     public Instant recoveredAt;
     public Instant closedAt;
     /** Incremented on every re-open; policy counters only consider actions of the current epoch. */

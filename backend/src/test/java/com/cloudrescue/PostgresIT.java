@@ -27,12 +27,18 @@ public abstract class PostgresIT {
 
     @BeforeEach
     protected void cleanDatabase() {
-        jdbc.execute("DELETE FROM policy_runs");
-        jdbc.execute("DELETE FROM remediation_actions");
-        jdbc.execute("DELETE FROM incident_state_transitions");
-        jdbc.execute("DELETE FROM incidents");
-        jdbc.execute("DELETE FROM fault_injections");
-        jdbc.execute("DELETE FROM idempotency_records");
-        jdbc.execute("UPDATE service_nodes SET active = (role = 'PRIMARY')");
-    }
+    jdbc.execute("DELETE FROM policy_runs");
+    jdbc.execute("DELETE FROM remediation_actions");
+    jdbc.execute("DELETE FROM incident_state_transitions");
+    jdbc.execute("DELETE FROM incidents");
+
+    // Delete dependent recovery episodes before fault injections.
+    jdbc.execute("DELETE FROM recovery_failure_episodes");
+
+    jdbc.execute("DELETE FROM fault_injections");
+    jdbc.execute("DELETE FROM idempotency_records");
+    jdbc.execute("UPDATE service_fencing_tokens SET current_token = 0, updated_at = now()");
+    jdbc.execute("UPDATE service_nodes SET active = (role = 'PRIMARY')");
+}
+
 }

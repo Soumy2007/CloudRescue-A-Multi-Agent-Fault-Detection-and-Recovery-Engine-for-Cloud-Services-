@@ -14,6 +14,8 @@ public class RemediationAction {
     public Long incidentId;
     public int seqNo;
     public int epoch;
+    /** Ownership generation authorizing this remediation execution. */
+    public long fencingToken;
     @Enumerated(EnumType.STRING)
     public ActionType actionType;
     @Enumerated(EnumType.STRING)

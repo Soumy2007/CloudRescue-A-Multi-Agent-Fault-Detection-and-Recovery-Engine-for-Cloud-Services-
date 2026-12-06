@@ -2,6 +2,7 @@ package com.cloudrescue.monitor;
 
 import com.cloudrescue.fault.FaultService;
 import com.cloudrescue.incident.Incident;
+import com.cloudrescue.incident.RecoveryBudgetService;
 import com.cloudrescue.incident.IncidentRepository;
 import com.cloudrescue.incident.IncidentService;
 import com.cloudrescue.incident.IncidentState;
@@ -29,6 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+
 /**
  * Polls every node, keeps a rolling probe history, and opens an incident when the active node of a service
  * fails at least 3 of its last 5 probes. A duplicate incident for an unresolved failure is prevented by an
@@ -54,19 +56,33 @@ public class MonitorService {
     private final AvailabilityTracker availability;
     private final RecoveryMetrics metrics;
     private final long autoReopenMinAgeMs;
-    private final int autoReopenMaxEpoch;
+    private final int autoReopenMaxAttempts;
+
+    private static final int HEALTHY_PROBES_TO_RESET = 5;
+
+    private final Map<String, Integer> consecutiveHealthyProbes = new HashMap<>();
     private final Map<Long, Deque<Sample>> history = new HashMap<>();
 
-    public MonitorService(ServiceNodeRepository nodes, SimulatorService simulator, IncidentService incidentService,
-                          IncidentRepository incidentRepo, FaultService faultService, PolicyRegistry policies,
-                          AvailabilityTracker availability, RecoveryMetrics metrics,
-                          @Value("${cloudrescue.recovery.auto-reopen.min-age-ms:30000}") long autoReopenMinAgeMs,
-                          @Value("${cloudrescue.recovery.auto-reopen.max-epoch:3}") int autoReopenMaxEpoch,
-                          @Value("${cloudrescue.monitor.probe-timeout-ms:1000}") int probeTimeoutMs,
-                          @Value("${cloudrescue.workers.enabled:true}") boolean enabled) {
+private final RecoveryBudgetService recoveryBudgetService;
+
+   public MonitorService(
+        ServiceNodeRepository nodes,
+        SimulatorService simulator,
+        IncidentService incidentService,
+        RecoveryBudgetService recoveryBudgetService,
+        IncidentRepository incidentRepo,
+        FaultService faultService,
+        PolicyRegistry policies,
+        AvailabilityTracker availability,
+        RecoveryMetrics metrics,
+        @Value("${cloudrescue.recovery.auto-reopen.min-age-ms:30000}") long autoReopenMinAgeMs,
+        @Value("${cloudrescue.recovery.auto-reopen.max-attempts:3}") int autoReopenMaxAttempts,
+        @Value("${cloudrescue.monitor.probe-timeout-ms:1000}") int probeTimeoutMs,
+        @Value("${cloudrescue.workers.enabled:true}") boolean enabled) {
         this.nodes = nodes;
         this.simulator = simulator;
         this.incidentService = incidentService;
+        this.recoveryBudgetService = recoveryBudgetService;
         this.incidentRepo = incidentRepo;
         this.faultService = faultService;
         this.policies = policies;
@@ -75,25 +91,78 @@ public class MonitorService {
         this.availability = availability;
         this.metrics = metrics;
         this.autoReopenMinAgeMs = autoReopenMinAgeMs;
-        this.autoReopenMaxEpoch = autoReopenMaxEpoch;
+
+        if (autoReopenMaxAttempts < 1) {
+    throw new IllegalArgumentException(
+            "cloudrescue.recovery.auto-reopen.max-attempts must be at least 1"
+    );
+}
+        this.autoReopenMaxAttempts = autoReopenMaxAttempts;
     }
 
     @Scheduled(fixedDelayString = "${cloudrescue.monitor.poll-interval-ms:1000}")
-    public void poll() {
-        if (!enabled) return;
-        List<ServiceNode> all = nodes.findAll();
-        synchronized (this) {
-            for (ServiceNode n : all) {
-                HealthResult r = simulator.probe(n, probeTimeoutMs);
-                Deque<Sample> d = history.computeIfAbsent(n.id, k -> new ArrayDeque<>());
-                d.addLast(new Sample(r.ok(), r.latencyMs(), r.status()));
-                if (d.size() > HISTORY) d.removeFirst();
-                // Availability of the logical service = does the node SERVING traffic answer. Never cleared on recovery.
-                if (n.active) availability.record(n.serviceName, r.ok());
+  public void poll() {
+    if (!enabled) return;
+
+    List<ServiceNode> all = nodes.findAll();
+    List<String> servicesToResolve = new ArrayList<>();
+
+synchronized (this) {
+    for (ServiceNode n : all) {
+        HealthResult r = simulator.probe(n, probeTimeoutMs);
+
+        Deque<Sample> d = history.computeIfAbsent(
+                n.id, k -> new ArrayDeque<>());
+
+        d.addLast(new Sample(r.ok(), r.latencyMs(), r.status()));
+
+        if (d.size() > HISTORY) {
+            d.removeFirst();
+        }
+
+        if (n.active) {
+            availability.record(n.serviceName, r.ok());
+
+            if (r.ok()) {
+               int healthyCount =
+        consecutiveHealthyProbes.getOrDefault(n.serviceName, 0) + 1;
+
+consecutiveHealthyProbes.put(n.serviceName, healthyCount);
+
+                if (healthyCount >= HEALTHY_PROBES_TO_RESET) {
+                    servicesToResolve.add(n.serviceName);
+                }
+            } else {
+                consecutiveHealthyProbes.remove(n.serviceName);
             }
         }
+    }
+}
+
+for (String serviceName : servicesToResolve) {
+    try {
+        int resolved = recoveryBudgetService.resolveEpisode(serviceName);
+
+        synchronized (this) {
+            consecutiveHealthyProbes.remove(serviceName);
+        }
+
+        if (resolved > 0) {
+            log.info(
+                "Recovery budget reset after {} consecutive healthy probes for {}",
+                HEALTHY_PROBES_TO_RESET,
+                serviceName
+            );
+        }
+    } catch (RuntimeException e) {
+        log.warn("Failed to reset recovery budget for {}. Will retry on next poll.",
+                serviceName, e);
+    }
+}
         for (ServiceNode n : all) {
-            if (!n.active || failuresInWindow(n.id) < DETECT_FAILURES) continue;
+            if (!n.active) continue;
+            int failures = failuresInWindow(n.id);
+            if (failures < DETECT_FAILURES) continue;
             FailureType type = classify(n, all);
             if (incidentRepo.existsByServiceNameAndStateNot(n.serviceName, IncidentState.RECOVERED)) {
                 // An unresolved incident exists. If it is a stale FAILED/ESCALATED one, the service has failed again
@@ -114,40 +183,35 @@ public class MonitorService {
             }
         }
     }
- // edit in 3/11/2024: Added tryAutoReopen() to handle reopening stale incidents when a service fails again.
-    private void tryAutoReopen(ServiceNode n, FailureType type) {
+   private void tryAutoReopen(ServiceNode n, FailureType type) {
     try {
-        Long activeFaultId = faultService.findActiveFaultId(n);
+        Long faultId = faultService.findActiveFaultId(n);
 
-        if (activeFaultId == null) {
-            return;
-        }
+        recoveryBudgetService.tryReopen(
+                n,
+                type,
+                policies.active().name(),
+                faultId,
+                autoReopenMaxAttempts,
+                Duration.ofMillis(autoReopenMinAgeMs)
+        ).ifPresent(result -> {
+            Incident reopened = result.incident();
 
-        incidentRepo.findFirstByServiceNameAndStateNotOrderByIdDesc(
-                        n.serviceName, IncidentState.RECOVERED)
-                .flatMap(blocking -> incidentService.reopenIfStale(
-                        blocking.id,
-                        policies.active().name(),
-                        type,
-                        activeFaultId,
-                        Duration.ofMillis(autoReopenMinAgeMs),
-                        autoReopenMaxEpoch))
-                .ifPresent(reopened ->
-                        EventLog.info(log, "incident.auto_reopened",
-                                "incident_id", reopened.id,
-                                "service", n.serviceName,
-                                "region", n.region,
-                                "failure_type", type,
-                                "fault_id", activeFaultId,
-                                "policy", reopened.policyName,
-                                "epoch", reopened.epoch));
+            EventLog.info(log, "incident.auto_reopened",
+                    "incident_id", reopened.id,
+                    "service", n.serviceName,
+                    "region", n.region,
+                    "failure_type", type,
+                    "policy", reopened.policyName,
+                    "epoch", reopened.epoch,
+                    "attempt_for_this_failure", result.attempt(),
+                    "max_attempts", autoReopenMaxAttempts);
+        });
 
     } catch (RuntimeException e) {
         log.debug("Auto re-open skipped for {}: {}", n.serviceName, e.toString());
     }
 }
-
-// upto this point 3/11/2026
 
     private synchronized int failuresInWindow(Long nodeId) {
         Deque<Sample> d = history.get(nodeId);
