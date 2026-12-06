@@ -7,3 +7,7 @@ frontend/dist/
 *.log
 node_modules/
 *.backup
+# Eclipse IDE metadata
+.project
+.classpath
+.settings/
