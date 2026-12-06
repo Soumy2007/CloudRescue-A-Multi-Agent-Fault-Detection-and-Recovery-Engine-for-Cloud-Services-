@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.cloudrescue.incident.IncidentState.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,6 +45,7 @@ class RecoveryCorrectnessIT extends PostgresIT {
     @Autowired RemediationActionRepository actions;
     @Autowired RemediationService remediation;
     @Autowired SimulatorService simulator;
+    @Autowired FencingService fencing;
 
     @AfterEach
     void resetFaults() {
@@ -91,7 +93,182 @@ class RecoveryCorrectnessIT extends PostgresIT {
     private List<RemediationAction> actionsOf(long id) {
         return actions.findByIncidentIdOrderBySeqNoAsc(id);
     }
+    @Test
+void staleFencingTokenIsRejectedBeforeOperationExecutes() {
+    // First action receives token 1.
+    long oldToken = fencing.issueToken(PAYMENT);
 
+    // A newer action receives token 2.
+    long newToken = fencing.issueToken(PAYMENT);
+
+    assertTrue(newToken > oldToken, "fencing tokens must increase");
+
+    AtomicBoolean operationExecuted = new AtomicBoolean(false);
+
+    // The older action must be rejected.
+    assertThrows(
+            StaleFencingTokenException.class,
+            () -> fencing.executeWithToken(
+                    PAYMENT,
+                    oldToken,
+                    () -> {
+                        operationExecuted.set(true);
+                        return "executed";
+                    }
+            )
+    );
+
+    assertFalse(
+            operationExecuted.get(),
+            "stale operation must never execute"
+    );
+
+    // The latest token must still be accepted.
+    String result = fencing.executeWithToken(
+            PAYMENT,
+            newToken,
+            () -> "executed"
+    );
+
+    assertEquals("executed", result);
+    }
+    @Test
+void staleTokenCannotExecuteRemediationSideEffect() {
+    faults.inject(FaultType.CRASH, node("A").id, null, null, null);
+
+    Incident incident = open(FailureType.UNAVAILABLE, "COST_AWARE");
+    RemediationAction action = newAction(incident, ActionType.RESTART);
+
+    long oldToken = fencing.issueToken(incident.serviceName);
+    long newToken = fencing.issueToken(incident.serviceName);
+
+    action.fencingToken = oldToken;
+
+    assertTrue(newToken > oldToken);
+
+    assertThrows(
+            StaleFencingTokenException.class,
+            () -> remediation.execute(incident, action)
+    );
+
+    assertEquals(
+            0,
+            simulator.effectCount(action.idempotencyKey),
+            "A stale token must not execute a restart"
+    );
+
+    assertEquals(
+            0,
+            simulator.duplicateEffects(),
+            "A stale token must not create duplicate effects"
+    );
+    }
+    @Test
+void concurrentTokenAllocationsAreUniqueAndIncreasing() throws Exception {
+    int workers = 10;
+
+    ExecutorService pool = Executors.newFixedThreadPool(workers);
+    CountDownLatch ready = new CountDownLatch(workers);
+    CountDownLatch start = new CountDownLatch(1);
+
+    List<Future<Long>> futures = new ArrayList<>();
+
+    for (int i = 0; i < workers; i++) {
+        futures.add(pool.submit(() -> {
+            ready.countDown();
+            start.await();
+            return fencing.issueToken(PAYMENT);
+        }));
+    }
+
+    assertTrue(ready.await(10, TimeUnit.SECONDS));
+    start.countDown();
+
+    List<Long> tokens = new ArrayList<>();
+
+    for (Future<Long> future : futures) {
+        tokens.add(future.get(20, TimeUnit.SECONDS));
+    }
+
+    pool.shutdown();
+
+    assertEquals(workers, tokens.stream().distinct().count(),
+            "Every worker must receive a unique token");
+
+    List<Long> sorted = tokens.stream().sorted().toList();
+
+    for (int i = 1; i < sorted.size(); i++) {
+        assertTrue(sorted.get(i) > sorted.get(i - 1),
+                "Tokens must be strictly increasing");
+    }
+
+    assertEquals(10L, jdbc.queryForObject(
+            "SELECT current_token FROM service_fencing_tokens WHERE service_name = ?",
+            Long.class,
+            PAYMENT
+    ));
+}
+
+    @Test
+void newTokenAllocationWaitsForInFlightOperation() throws Exception {
+    long oldToken = fencing.issueToken(PAYMENT);
+
+    CountDownLatch operationStarted = new CountDownLatch(1);
+    CountDownLatch releaseOperation = new CountDownLatch(1);
+    CountDownLatch allocationStarted = new CountDownLatch(1);
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+
+    try {
+        Future<String> operation = pool.submit(() ->
+                fencing.executeWithToken(
+                        PAYMENT,
+                        oldToken,
+                        () -> {
+                            operationStarted.countDown();
+
+                            try {
+                                if (!releaseOperation.await(10, TimeUnit.SECONDS)) {
+                                    throw new IllegalStateException("Timed out waiting");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(e);
+                            }
+
+                            return "completed";
+                        }
+                )
+        );
+
+        assertTrue(operationStarted.await(10, TimeUnit.SECONDS));
+
+        Future<Long> newerToken = pool.submit(() -> {
+            allocationStarted.countDown();
+            return fencing.issueToken(PAYMENT);
+        });
+
+        assertTrue(allocationStarted.await(10, TimeUnit.SECONDS));
+
+        // New token allocation must wait for the active operation.
+        assertThrows(
+                java.util.concurrent.TimeoutException.class,
+                () -> newerToken.get(500, TimeUnit.MILLISECONDS)
+        );
+
+        releaseOperation.countDown();
+
+        assertEquals("completed", operation.get(10, TimeUnit.SECONDS));
+
+        assertTrue(
+                newerToken.get(10, TimeUnit.SECONDS) > oldToken
+        );
+
+    } finally {
+        releaseOperation.countDown();
+        pool.shutdownNow();
+    }
+}
     // ---------- required scenarios ----------
 
     @Test
@@ -217,6 +394,50 @@ class RecoveryCorrectnessIT extends PostgresIT {
         assertTrue(r.message().contains("replayed"), r.message());
         assertEquals(1, simulator.effectCount(a.idempotencyKey));
     }
+
+
+@Test
+void staleRunningActionCanRecoverAfterWorkerRestart() {
+    faults.inject(FaultType.CRASH, node("A").id, null, null, null);
+
+    Incident incident = reopenedWith(ActionType.RESTART);
+
+    // Run analysis so the incident enters REMEDIATING
+    // and the restart action is created.
+    steps(incident.id, 1);
+
+    assertEquals(REMEDIATING, incidents.get(incident.id).state);
+
+    RemediationAction action = actionsOf(incident.id).get(0);
+
+    long oldToken = fencing.issueToken(incident.serviceName);
+    long newerToken = fencing.issueToken(incident.serviceName);
+
+    assertTrue(newerToken > oldToken);
+
+    // Simulate a crash after RUNNING was persisted,
+    // but before the remediation side effect executed.
+    jdbc.update("""
+        UPDATE remediation_actions
+        SET status = 'RUNNING',
+            fencing_token = ?,
+            started_at = now()
+        WHERE id = ?
+        """, oldToken, action.id);
+
+    // The restarted worker should recover the stale action.
+    worker.step(incident.id);
+
+    RemediationAction recovered = actions.findById(action.id).orElseThrow();
+
+    assertEquals(ActionStatus.SUCCEEDED, recovered.status);
+    assertTrue(recovered.fencingToken > newerToken);
+
+    assertEquals(RECOVERED, incidents.get(incident.id).state);
+    assertEquals(1, simulator.effectCount(action.idempotencyKey));
+    assertEquals(0, simulator.duplicateEffects());
+}
+
 
     @Test
     void concurrentWorkersLeaveConsistentStateAndApplyTheEffectOnce() throws Exception {

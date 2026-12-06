@@ -36,8 +36,81 @@ public class RecoveryMetrics {
     private final AtomicBoolean warned = new AtomicBoolean();
 
     public RecoveryMetrics(MeterRegistry registry) {
-        this.registry = registry;
+    this.registry = registry;
+
+    if (registry != null) {
+        initializeMetrics();
     }
+}
+
+   private void initializeMetrics() {
+
+    // 1. Register all incident detection metrics
+    for (FailureType type : FailureType.values()) {
+        Counter.builder("cloudrescue.incidents.detected")
+                .description("Incidents opened by the monitor")
+                .tag("failure_type", label(type))
+                .register(registry);
+    }
+
+    // 2. Register policy decision metrics
+    for (ActionType action : ActionType.values()) {
+        Counter.builder("cloudrescue.policy.decisions")
+                .description("Recovery policy decisions")
+                .tag("policy", "cost_aware")
+                .tag("decision", label(action))
+                .register(registry);
+    }
+
+    // 3. Register recovery attempts for executable actions
+    for (ActionType action : ActionType.values()) {
+        if (!action.isExecutable()) {
+            continue;
+        }
+
+        for (String result : new String[]{"success", "failure"}) {
+            Counter.builder("cloudrescue.recovery.attempts")
+                    .description("Executed recovery actions")
+                    .tag("action", label(action))
+                    .tag("result", result)
+                    .register(registry);
+        }
+    }
+
+    // 4. Register verification outcomes
+    for (VerificationOutcome outcome : VerificationOutcome.values()) {
+        Counter.builder("cloudrescue.recovery.verification")
+                .description("Post-action verification outcomes")
+                .tag("outcome", label(outcome))
+                .register(registry);
+    }
+
+    // 5. Register final incident states
+    for (IncidentState state : new IncidentState[]{
+            IncidentState.RECOVERED,
+            IncidentState.FAILED,
+            IncidentState.ESCALATED
+    }) {
+        Counter.builder("cloudrescue.incidents.closed")
+                .description("Incidents that reached a final state")
+                .tag("state", label(state))
+                .register(registry);
+    }
+
+    // 6. Register retry counter
+    Counter.builder("cloudrescue.recovery.retries")
+            .description("Further recovery actions after earlier failures")
+            .register(registry);
+
+    // 7. Register recovery duration timers
+    for (String path : new String[]{"automatic", "operator_reopened"}) {
+        Timer.builder("cloudrescue.recovery.duration")
+                .description("Time from incident detection to verified recovery")
+                .tag("path", path)
+                .serviceLevelObjectives(DURATION_BUCKETS)
+                .register(registry);
+    }
+}
 
     /** cloudrescue.incidents.detected{failure_type}: incidents opened by the monitor. Counter. */
     public void incidentDetected(FailureType type) {

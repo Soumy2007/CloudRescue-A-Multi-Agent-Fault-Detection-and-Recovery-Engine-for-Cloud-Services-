@@ -26,7 +26,11 @@ public final class Dtos {
         public static IncidentDto of(Incident i) {
             return new IncidentDto(i.id, i.serviceName, i.failureType.name(), i.state.name(), i.policyName,
                     i.detectedAt, i.recoveredAt,
-                    i.recoveredAt == null || i.epoch > 0 ? null : Duration.between(i.detectedAt, i.recoveredAt).toMillis() / 1000.0,
+                    i.recoveredAt == null ? null :
+                            Duration.between(
+                                    i.reopenedAt != null ? i.reopenedAt : i.detectedAt,
+                                    i.recoveredAt
+                            ).toMillis() / 1000.0,
                     i.faultInjectionId, i.epoch, i.summary);
         }
     }
@@ -77,6 +81,51 @@ public final class Dtos {
 
     public record ExperimentRequest(List<String> scenarios, List<String> policies, @Min(1) @Max(200) Integer trials,
                                     Long seed, Boolean idempotencyEnabled) {}
+    public record TrafficResponse(
+            String serviceName,
+            Long nodeId,
+            String region,
+            boolean success,
+            int status,
+            int latencyMs,
+            String message
+    ) {}
 
+    public record TrafficHistoryDto(
+            Long id,
+            String serviceName,
+            Long nodeId,
+            String region,
+            boolean success,
+            int status,
+            int latencyMs,
+            String message,
+            Instant requestedAt
+    ) {
+        public static TrafficHistoryDto of(
+                com.cloudrescue.traffic.TrafficRequest request) {
+            return new TrafficHistoryDto(
+                    request.id,
+                    request.serviceName,
+                    request.nodeId,
+                    request.region,
+                    request.success,
+                    request.status,
+                    request.latencyMs,
+                    request.message,
+                    request.requestedAt
+            );
+        }
+    }
+
+    public record TrafficStatsDto(
+            long totalRequests,
+            long successfulRequests,
+            long failedRequests,
+            double successRate,
+            double averageLatencyMs,
+            long regionARequests,
+            long regionBRequests
+    ) {}
     public record PageDto<T>(List<T> items, int page, int size, long total) {}
 }

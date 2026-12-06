@@ -11,11 +11,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
-// edit in update 3/11/2026
-import com.cloudrescue.fault.FaultService;
-import com.cloudrescue.fault.FaultInjection;
-import com.cloudrescue.fault.FaultType;
-// upto this point
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -31,33 +26,13 @@ class IncidentAutoReopenIT extends PostgresIT {
     @Autowired IncidentService incidents;
     @Autowired ServiceNodeRepository nodes;
 
-    @Autowired FaultService faultService;
-
-  // edit in 3/11/2026
-   private Incident incidentIn(IncidentState finalState) {
-    ServiceNode n = nodes.findByServiceNameAndActiveTrue("payment-service").orElseThrow();
-
-    FaultInjection originalFault =
-            faultService.inject(FaultType.CRASH, n.id, null, null, null);
-
-    Incident i = incidents.open(
-            n, FailureType.UNAVAILABLE, "FIXED_RETRY",
-            originalFault.id, "test");
-
-    incidents.transition(i.id, DETECTED, ANALYZING, "t");
-    incidents.transition(i.id, ANALYZING, finalState, "final");
-
-    return i;
-}
-   private Long injectNewFault() {
-    ServiceNode n = nodes.findByServiceNameAndActiveTrue("payment-service").orElseThrow();
-
-    return faultService.inject(
-            FaultType.CRASH, n.id, null, null, null
-    ).id;
-}
-
- // upto this point
+    private Incident incidentIn(IncidentState finalState) {
+        ServiceNode n = nodes.findByServiceNameAndActiveTrue("payment-service").orElseThrow();
+        Incident i = incidents.open(n, FailureType.UNAVAILABLE, "FIXED_RETRY", null, "test");
+        incidents.transition(i.id, DETECTED, ANALYZING, "t");
+        incidents.transition(i.id, ANALYZING, finalState, "final");
+        return i;
+    }
 
     /** Pretend the incident reached its current state this many seconds ago. */
     private void age(long id, int seconds) {
@@ -70,14 +45,7 @@ class IncidentAutoReopenIT extends PostgresIT {
         Incident i = incidentIn(FAILED);
         age(i.id, 120);
 
-Optional<Incident> reopened = incidents.reopenIfStale(
-        i.id,
-        "COST_AWARE",
-        FailureType.REGION_SUSPECTED,
-        injectNewFault(),
-        MIN_AGE,
-        3
-);
+        Optional<Incident> reopened = incidents.reopenIfStale(i.id, "COST_AWARE", FailureType.REGION_SUSPECTED, null, MIN_AGE);
 
         assertTrue(reopened.isPresent());
         Incident now = incidents.get(i.id);
@@ -96,44 +64,25 @@ Optional<Incident> reopened = incidents.reopenIfStale(
     void reopensAStaleEscalatedIncidentToo() {
         Incident i = incidentIn(ESCALATED);
         age(i.id, 120);
-        assertTrue(incidents.reopenIfStale( i.id,
-        "COST_AWARE",
-        FailureType.REGION_SUSPECTED,
-        injectNewFault(),
-        MIN_AGE,
-        3
-        ).isPresent());
+        assertTrue(incidents.reopenIfStale(i.id, "COST_AWARE", FailureType.UNAVAILABLE,null, MIN_AGE).isPresent());
         assertEquals(ANALYZING, incidents.get(i.id).state);
     }
 
     @Test
     void leavesARecentlyFinishedIncidentAlone() {
         Incident i = incidentIn(FAILED);                     // finished just now, younger than MIN_AGE
-        assertTrue(incidents.reopenIfStale( i.id,
-        "COST_AWARE",
-        FailureType.REGION_SUSPECTED,
-        injectNewFault(),
-        MIN_AGE,
-        3
-           ).isEmpty());
+        assertTrue(incidents.reopenIfStale(i.id, "COST_AWARE", FailureType.UNAVAILABLE,null, MIN_AGE).isEmpty());
         assertEquals(FAILED, incidents.get(i.id).state);
         assertEquals(0, incidents.get(i.id).epoch);
     }
 
     @Test
-    void stopsAfterTheMaximumNumberOfReopens() {
+    void anEarlierReopenCountDoesNotBlockAReopen() {
         Incident i = incidentIn(FAILED);
         age(i.id, 120);
-        jdbc.update("UPDATE incidents SET epoch = 3 WHERE id = ?", i.id);
-        assertTrue(incidents.reopenIfStale(
-            i.id,
-            "COST_AWARE",
-            FailureType.REGION_SUSPECTED,
-            injectNewFault(),
-            MIN_AGE,
-            3
-        ).isEmpty());
-        assertEquals(FAILED, incidents.get(i.id).state, "a service that cannot be repaired is not retried forever");
+        jdbc.update("UPDATE incidents SET epoch = 5 WHERE id = ?", i.id);   // the per-failure budget lives in the monitor
+        assertTrue(incidents.reopenIfStale(i.id, "COST_AWARE", FailureType.UNAVAILABLE,null, MIN_AGE).isPresent());
+        assertEquals(6, incidents.get(i.id).epoch);
     }
 
     @Test
@@ -141,12 +90,7 @@ Optional<Incident> reopened = incidents.reopenIfStale(
         ServiceNode n = nodes.findByServiceNameAndActiveTrue("payment-service").orElseThrow();
         Incident i = incidents.open(n, FailureType.UNAVAILABLE, "COST_AWARE", null, "test");   // DETECTED
         age(i.id, 120);
-        assertTrue(incidents.reopenIfStale( i.id,
-        "COST_AWARE",
-        FailureType.REGION_SUSPECTED,
-        injectNewFault(),
-        MIN_AGE,
-        3).isEmpty());
+        assertTrue(incidents.reopenIfStale(i.id, "COST_AWARE", FailureType.UNAVAILABLE,null , MIN_AGE).isEmpty());
         assertEquals(DETECTED, incidents.get(i.id).state);
     }
 }

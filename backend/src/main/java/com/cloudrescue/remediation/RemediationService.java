@@ -36,16 +36,19 @@ public class RemediationService {
     private final SimulatorService simulator;
     private final IdempotencyService idempotency;
     private final FaultService faults;
+    private final FencingService fencing;
     private final TransactionTemplate tx;
     private final int probeTimeoutMs;
 
     public RemediationService(ServiceNodeRepository nodes, SimulatorService simulator, IdempotencyService idempotency,
-                              FaultService faults, PlatformTransactionManager txManager,
-                              @Value("${cloudrescue.monitor.probe-timeout-ms:1000}") int probeTimeoutMs) {
+                              FaultService faults, FencingService fencing,
+                              PlatformTransactionManager txManager,
+                         @Value("${cloudrescue.monitor.probe-timeout-ms:1000}") int probeTimeoutMs) {
         this.nodes = nodes;
         this.simulator = simulator;
         this.idempotency = idempotency;
         this.faults = faults;
+        this.fencing = fencing;
         this.tx = new TransactionTemplate(txManager);
         this.probeTimeoutMs = probeTimeoutMs;
     }
@@ -74,12 +77,20 @@ public class RemediationService {
             throw new IllegalStateException("prepare() must run before execute()");
         }
         String hash = sha256(action.actionType + "|" + inc.id + "|" + inc.serviceName + "|" + action.seqNo
-                + "|" + action.targetNodeId + "|" + action.expectedActiveNodeId);
+        + "|" + action.targetNodeId + "|" + action.expectedActiveNodeId
+        );
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
-                var outcome = idempotency.execute(action.idempotencyKey, hash,
-                        () -> perform(action, action.idempotencyKey).toStored(),
-                        simulator::effectResult);
+                var outcome = fencing.executeWithToken(
+                         inc.serviceName,
+                         action.fencingToken,
+                         () -> idempotency.execute(
+                               action.idempotencyKey,
+                               hash,
+                               () -> perform(action, action.idempotencyKey).toStored(),
+                               simulator::effectResult
+                   )
+              );
                 ActionResult r = ActionResult.fromStored(outcome.result());
                 if (r.success() && action.actionType == ActionType.RESTART) {
                     faults.endProcessFaultsOnNode(action.targetNodeId, "RESTART");
