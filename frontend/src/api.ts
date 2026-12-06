@@ -1,3 +1,4 @@
+import { getToken } from './auth'
 export interface NodeHealth {
   id: number; serviceName: string; region: 'A' | 'B'; role: string; active: boolean
   healthy: boolean | null; latencyMs: number | null; status: number | null
@@ -34,14 +35,67 @@ export interface Live {
   perPolicy: { policy: string; incidents: number; recovered: number; meanRecoverySec: number | null; meanDetectionDelaySec: number | null }[]
   duplicateEffects: number
 }
+export interface TrafficStats {
+  totalRequests: number
+  successfulRequests: number
+  failedRequests: number
+  successRate: number
+  averageLatencyMs: number
+  regionARequests: number
+  regionBRequests: number
+}
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...init })
+export interface TrafficHistory {
+  id: number
+  serviceName: string
+  nodeId: number
+  region: 'A' | 'B'
+  success: boolean
+  status: number
+  latencyMs: number
+  message: string
+  requestedAt: string
+}
+
+export interface TrafficResponse {
+  serviceName: string
+  nodeId: number
+  region: string
+  success: boolean
+  status: number
+  latencyMs: number
+  message: string
+}
+export async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers)
+
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  const token = getToken()
+
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+  })
+
   if (!res.ok) {
     let msg = res.statusText
-    try { msg = (await res.json()).message ?? msg } catch { /* not JSON */ }
+
+    try {
+      msg = (await res.json()).message ?? msg
+    } catch {
+      // Response was not JSON
+    }
+
     throw new Error(msg)
   }
+
   return res.json() as Promise<T>
 }
 
@@ -50,7 +104,7 @@ export const api = {
   incidents: () => call<Page<Incident>>('/api/incidents?size=50'),
   incident: (id: number) => call<IncidentDetail>(`/api/incidents/${id}`),
   reopen: (id: number, action?: string) =>
-    call<Incident>(`/api/incidents/${id}/reopen`, { method: 'POST', body: JSON.stringify({ action: action ?? null }) }),
+      call<Incident>(`/api/incidents/${id}/reopen`, { method: 'POST', body: JSON.stringify({ action: action ?? null }) }),
   faults: () => call<Fault[]>('/api/faults'),
   inject: (body: object) => call<Fault>('/api/faults', { method: 'POST', body: JSON.stringify(body) }),
   resetFaults: () => call<{ ended: number }>('/api/faults/reset', { method: 'POST' }),
@@ -59,4 +113,17 @@ export const api = {
   runExperiment: (body: object) => call<ExperimentSummary>('/api/experiments', { method: 'POST', body: JSON.stringify(body) }),
   metrics: () => call<MetricDef[]>('/api/analytics/metrics'),
   live: () => call<Live>('/api/analytics/live'),
+  trafficStats: () =>
+      call<TrafficStats>('/api/traffic/stats'),
+
+  trafficHistory: (page = 0, size = 20) =>
+      call<Page<TrafficHistory>>(
+          `/api/traffic/history?page=${page}&size=${size}`
+      ),
+
+  trafficRequest: (serviceName: string) =>
+      call<TrafficResponse>(
+          `/api/traffic/${encodeURIComponent(serviceName)}`,
+          { method: 'POST' }
+      ),
 }
